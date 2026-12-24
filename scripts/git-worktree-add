@@ -1,0 +1,98 @@
+#!/usr/bin/env bash
+
+# Usage: source +git-worktree-add <branch>
+#
+# Creates a worktree for <branch> in the current directory and changes into it.
+# Slashes become dashes in the directory name: feat/login -> ./feat-login
+#
+# Source this script so the directory change applies to your shell. It must
+# therefore work in both zsh and bash, and must never call 'exit'.
+
+_git_worktree_add() {
+    local branch=${1}
+    if [[ -z "${branch}" ]]; then
+        echo "Must specify a branch name"
+        return 1
+    fi
+
+    local directory=${branch//\//-}
+    local remote=""
+    local candidate
+    local lookup_status
+
+    # Check first: 'git worktree add -B' resets the branch before it notices this.
+    if [[ -e "${directory}" ]]; then
+        echo "'${directory}' already exists"
+        return 1
+    fi
+
+    for candidate in upstream origin; do
+        if ! git remote | grep -qx "${candidate}"; then
+            continue
+        fi
+
+        # Use the full ref: a bare name would also match other/prefix/<branch>.
+        git ls-remote --exit-code "${candidate}" "refs/heads/${branch}" > /dev/null
+        lookup_status=$?
+        if [[ ${lookup_status} -eq 0 ]]; then
+            remote=${candidate}
+            break
+        elif [[ ${lookup_status} -ne 2 ]]; then # 2 means "no such branch"
+            echo "Could not check for '${branch}' on ${candidate}"
+            return 1
+        fi
+    done
+
+    if [[ -n "${remote}" ]]; then
+        _git_worktree_add_from_remote "${branch}" "${directory}" "${remote}"
+        return
+    fi
+
+    if git show-ref --verify --quiet "refs/heads/${branch}"; then
+        git worktree add "${directory}" "${branch}" || return 1
+    else
+        git worktree add -b "${branch}" "${directory}" || return 1
+    fi
+
+    cd "${directory}" \
+        && git push --set-upstream origin "${branch}"
+}
+
+# Checks out the branch at exactly the commit the remote has.
+_git_worktree_add_from_remote() {
+    local branch=${1}
+    local directory=${2}
+    local remote=${3}
+    local remote_ref="refs/remotes/${remote}/${branch}"
+    local local_commits
+    local answer
+
+    # Bare clones have no fetch refspec by default, so spell it out.
+    git fetch "${remote}" "+refs/heads/${branch}:${remote_ref}" || return 1
+
+    if git show-ref --verify --quiet "refs/heads/${branch}"; then
+        local_commits=$(git log --oneline "${remote_ref}..refs/heads/${branch}") || return 1
+        if [[ -n "${local_commits}" ]]; then
+            echo
+            echo "Local branch '${branch}' has commits that are not on ${remote}:"
+            echo "${local_commits}"
+            echo
+            printf "Discard them and reset to %s/%s? (y/n): " "${remote}" "${branch}"
+            read -r answer
+            if [[ "${answer}" != "y" ]]; then
+                echo "No worktree created"
+                return 1
+            fi
+        fi
+    fi
+
+    # -B creates the branch or resets it, and refuses if it is checked out elsewhere.
+    git worktree add --no-track -B "${branch}" "${directory}" "${remote_ref}" || return 1
+
+    # 'git branch --set-upstream-to' fails without a fetch refspec, so set it directly.
+    git config "branch.${branch}.remote" "${remote}" \
+        && git config "branch.${branch}.merge" "refs/heads/${branch}" \
+        && cd "${directory}"
+}
+
+_git_worktree_add "${1}"
