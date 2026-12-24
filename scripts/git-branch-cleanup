@@ -1,50 +1,124 @@
 #!/usr/bin/env bash
 
+# Usage: +git-branch-cleanup <branch>
+#
+# Deletes the local branch, then the same branch on upstream and origin.
+# Refuses to delete a remote's default branch. If the local branch is kept,
+# the remote branches are kept too.
+#
+# Asks first if the branch's changes are not on a remote's default branch.
+# Regular, squash, and rebase merges all count as merged.
+
 branch=${1}
 if [[ -z "${branch}" ]]; then
     echo "Must specify a branch name"
     exit 1
 fi
 
-UPSTREAM_STATUS=1
-ORIGIN_STATUS=1
+# Succeeds if every commit in <branch> has a commit with the same diff in <target>.
+has_equivalent_commits() {
+    local target=${1}
+    local commit=${2}
+    local result
 
-if git remote | grep upstream > /dev/null; then
-    git ls-remote --exit-code --heads upstream ${branch} > /dev/null
-    UPSTREAM_STATUS=$?
-    if [[ ${UPSTREAM_STATUS} -eq 0 ]]; then
-        git push --delete upstream ${branch}
+    # Each line is '- <hash>' if an equivalent exists, '+ <hash>' if not.
+    result=$(git cherry "${target}" "${commit}") || return 1
+    [[ -n "${result}" ]] && ! grep -q '^+' <<< "${result}"
+}
+
+is_merged() {
+    local target=${1}
+    local commit=${2}
+    local base
+    local merge_commits
+    local squashed
+
+    if git merge-base --is-ancestor "${commit}" "${target}"; then
+        return 0
     fi
-fi
 
-git ls-remote --exit-code --heads origin ${branch} > /dev/null
-ORIGIN_STATUS=$?
-if [[ ${ORIGIN_STATUS} -eq 0 ]]; then
-    git push --delete origin ${branch}
-fi
-
-if ! git branch --delete ${branch}; then
-    echo
-    printf "Do you really want to delete branch '${branch}'? (y/n): "
-    read -r delete_branch
-
-    if [[ "${delete_branch}" == "y" ]]; then
-        echo
-        git branch -D ${branch}
-    else
-        echo "did not force delete"
+    # Rebase merge. 'git cherry' skips merge commits, so it can't vouch for them.
+    merge_commits=$(git rev-list --merges "${target}..${commit}") || return 1
+    if [[ -z "${merge_commits}" ]] && has_equivalent_commits "${target}" "${commit}"; then
+        return 0
     fi
+
+    # Squash merge: combine the branch into one temporary commit and look for that.
+    base=$(git merge-base "${target}" "${commit}") || return 1
+    if git diff --quiet "${base}" "${commit}"; then
+        return 1 # No net change, so there is no diff to match
+    fi
+    squashed=$(git -c user.name=cleanup -c user.email=cleanup@localhost \
+        commit-tree "${commit}^{tree}" -p "${base}" -m "squashed") || return 1
+    has_equivalent_commits "${target}" "${squashed}"
+}
+
+# Finish every remote lookup before deleting anything.
+remotes_with_branch=()
+merge_targets=()
+for remote in upstream origin; do
+    if ! git remote | grep -qx "${remote}"; then
+        continue
+    fi
+
+    if ! remote_refs=$(git ls-remote --symref "${remote}" HEAD "refs/heads/${branch}"); then
+        echo "Could not read branches from ${remote}, nothing deleted"
+        exit 1
+    fi
+
+    if grep -qxF "ref: refs/heads/${branch}"$'\t'"HEAD" <<< "${remote_refs}"; then
+        echo "Refusing to delete '${branch}': it is the default branch on ${remote}"
+        exit 1
+    fi
+
+    if cut -f 2 <<< "${remote_refs}" | grep -qxF "refs/heads/${branch}"; then
+        remotes_with_branch+=("${remote}")
+    fi
+
+    default_branch=$(sed -n $'s|^ref: refs/heads/\\(.*\\)\tHEAD$|\\1|p' <<< "${remote_refs}")
+    if [[ -n "${default_branch}" ]]; then
+        default_ref="refs/remotes/${remote}/${default_branch}"
+        # Bare clones have no fetch refspec by default, so spell it out.
+        if ! git fetch --quiet "${remote}" "+refs/heads/${default_branch}:${default_ref}"; then
+            echo "Could not fetch '${default_branch}' from ${remote}, nothing deleted"
+            exit 1
+        fi
+        merge_targets+=("${default_ref}")
+    fi
+done
+
+if git show-ref --verify --quiet "refs/heads/${branch}"; then
+    # 'git branch --delete' accepts any pushed branch, even an unmerged one.
+    # The remote copy is deleted next, so check the default branches instead.
+    if [[ ${#merge_targets[@]} -eq 0 ]]; then
+        merge_targets=(HEAD)
+    fi
+
+    merged=false
+    for target in "${merge_targets[@]}"; do
+        if is_merged "${target}" "refs/heads/${branch}"; then
+            merged=true
+            break
+        fi
+    done
+
+    if [[ "${merged}" == false ]]; then
+        echo "Branch '${branch}' does not appear to be merged into ${merge_targets[*]#refs/remotes/}"
+        printf "Do you really want to delete branch '%s'? (y/n): " "${branch}"
+        read -r delete_branch
+        if [[ "${delete_branch}" != "y" ]]; then
+            echo "Nothing deleted"
+            exit 1
+        fi
+    fi
+
+    git branch -D "${branch}" || exit 1
+else
+    echo "No local branch '${branch}'"
 fi
 
-if [[ ${UPSTREAM_STATUS} -eq 0 || ${ORIGIN_STATUS} -eq 0 ]]; then
-    echo
-    echo "Remote branches deleted:"
-fi
-
-if [[ ${UPSTREAM_STATUS} -eq 0 ]]; then
-    printf "%-40s\n" "    upstream/${branch}"
-fi
-
-if [[ ${ORIGIN_STATUS} -eq 0 ]]; then
-    printf "%-40s\n" "    origin/${branch}"
-fi
+exit_status=0
+for remote in "${remotes_with_branch[@]}"; do
+    git push --delete "${remote}" "refs/heads/${branch}" || exit_status=1
+done
+exit ${exit_status}
